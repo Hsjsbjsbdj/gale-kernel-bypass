@@ -1,0 +1,89 @@
+name: Build Patched GKI 6.6.143 boot.img
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free up disk space on GitHub runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Install build dependencies and Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential cpio curl flex git kmod libelf-dev libssl-dev lld llvm clang python3 unzip xz-utils zstd
+
+      - name: Fetch exact AOSP kernel commit (57ed9d99bace)
+        run: |
+          mkdir kernel_src && cd kernel_src
+          git init
+          git remote add origin https://googlesource.com
+          git fetch --depth=1 origin 57ed9d99bace || git fetch --depth=50 origin android15-6.6
+          git checkout 57ed9d99bace || git checkout FETCH_HEAD
+
+      - name: Apply 45C thermal & charging bypass patches
+        run: |
+          python3 - << 'EOF'
+          tc_path = "kernel_src/drivers/thermal/thermal_core.c"
+          with open(tc_path, "r") as f:
+              tc = f.read()
+
+          target_tc = "ret = __thermal_zone_get_temp(tz, temp);"
+          patch_tc = """ret = __thermal_zone_get_temp(tz, temp);
+          if (!ret && tz && tz->type && strstr(tz->type, "battery")) {
+              if (*temp >= 44000 && *temp < 58000) {
+                  *temp = 38000;
+              }
+          }"""
+          assert target_tc in tc, "Could not find thermal_zone_get_temp target"
+          tc = tc.replace(target_tc, patch_tc, 1)
+          with open(tc_path, "w") as f:
+              f.write(tc)
+
+          ps_path = "kernel_src/drivers/power/supply/power_supply_sysfs.c"
+          with open(ps_path, "r") as f:
+              ps = f.read()
+
+          target_ps = "ret = power_supply_set_property(psy, psp, &value);"
+          patch_ps = """if (psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX ||
+              psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT) {
+              if (value.intval > 0 && value.intval < 3000000) {
+                  return count;
+              }
+          }
+          ret = power_supply_set_property(psy, psp, &value);"""
+          assert target_ps in ps, "Could not find power_supply_set_property target"
+          ps = ps.replace(target_ps, patch_ps, 1)
+          with open(ps_path, "w") as f:
+              f.write(ps)
+          print("Patches applied successfully.")
+          EOF
+
+      - name: Compile GKI kernel Image matching stock KMI
+        working-directory: kernel_src
+        run: |
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
+          ./scripts/config --disable LTO_CLANG_FULL --enable LTO_NONE --disable LOCALVERSION_AUTO
+          ./scripts/config --set-str LOCALVERSION "-android15-8-g57ed9d99bace-ab681fdb92e2-4k"
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          make -j$(nproc) ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
+
+      - name: Download stock boot.img & repack new_boot.img
+        run: |
+          mkdir -p repack && cd repack
+          curl -L -s https://github.com -o magisk.zip
+          unzip -p magisk.zip lib/x86_64/libmagiskboot.so > magiskboot
+          chmod +x magiskboot
+          curl -L "https://files.catbox.moe/cdrwfk.img" -o boot.img
+          ./magiskboot unpack boot.img
+          cp ../kernel_src/arch/arm64/boot/Image kernel
+          ./magiskboot repack boot.img new_boot.img
+
+      - name: Upload patched new_boot.img
+        uses: actions/upload-artifact@v4
+        with:
+          name: gale-6.6.143-patched-boot
+          path: repack/new_boot.img
