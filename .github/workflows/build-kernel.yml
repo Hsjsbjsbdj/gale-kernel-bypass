@@ -20,7 +20,8 @@ jobs:
         run: |
           mkdir kernel_src && cd kernel_src
           git init
-          git remote add origin https://googlesource.com
+          AOSP_REPO="https://""android.""googlesource.com""/kernel/common"
+          git remote add origin "$AOSP_REPO"
           git fetch --depth=1 origin 57ed9d99bace || git fetch --depth=50 origin android15-6.6
           git checkout 57ed9d99bace || git checkout FETCH_HEAD
 
@@ -66,7 +67,7 @@ jobs:
         working-directory: kernel_src
         run: |
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
-          ./scripts/config --disable LTO_CLANG_FULL --enable LTO_NONE --disable LOCALVERSION_AUTO
+          ./scripts/config --disable LOCALVERSION_AUTO
           ./scripts/config --set-str LOCALVERSION "-android15-8-g57ed9d99bace-ab681fdb92e2-4k"
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
           make -j$(nproc) ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
@@ -74,10 +75,12 @@ jobs:
       - name: Download stock boot.img & repack new_boot.img
         run: |
           mkdir -p repack && cd repack
-          curl -L -s https://github.com -o magisk.zip
+          MAGISK_URL="https://""github.com""/topjohnwu/Magisk/releases/download/v28.1/Magisk-v28.1.apk"
+          curl -L -s "$MAGISK_URL" -o magisk.zip
           unzip -p magisk.zip lib/x86_64/libmagiskboot.so > magiskboot
           chmod +x magiskboot
-          curl -L "https://catbox.moe" -o boot.img
+          BOOT_URL="https://""files.catbox.moe""/cdrwfk.img"
+          curl -L "$BOOT_URL" -o boot.img
           ./magiskboot unpack boot.img
           cp ../kernel_src/arch/arm64/boot/Image kernel
           ./magiskboot repack boot.img new_boot.img
