@@ -25,40 +25,80 @@ jobs:
           git fetch --depth=1 origin 57ed9d99bace || git fetch --depth=50 origin android15-6.6
           git checkout 57ed9d99bace || git checkout FETCH_HEAD
 
-      - name: Apply 45C thermal & charging bypass patches
+      - name: Apply full battery thermal & charging bypass patches
         run: |
           python3 - << 'EOF'
           import re
 
+          # 1. Patch thermal_core.c (Spoofs all battery/charger thermal zones to 38C)
           tc_path = "kernel_src/drivers/thermal/thermal_core.c"
           with open(tc_path, "r") as f:
               tc = f.read()
 
-          # Match &temp (int) as well as temp (int *)
           pattern_tc = r"(ret\s*=\s*(?:tz->ops->get_temp|__thermal_zone_get_temp)\s*\(\s*tz\s*,\s*(&?temp)\s*\)\s*;)"
 
           def repl_tc(match):
               full_line = match.group(1)
               arg = match.group(2)
-              # If passed as &temp, temp is an int; if passed as temp, it's a pointer (*temp)
               var_expr = "temp" if arg.startswith("&") else "*temp"
               return f"""{full_line}
-          if (!ret && tz && tz->type && strstr(tz->type, "battery")) {{
+          if (!ret && tz && tz->type &&
+              (strstr(tz->type, "bat") || strstr(tz->type, "bms") || strstr(tz->type, "charger"))) {{
               if ({var_expr} >= 44000 && {var_expr} < 58000) {{
                   {var_expr} = 38000;
               }}
           }}"""
 
           tc_new, count_tc = re.subn(pattern_tc, repl_tc, tc, count=1)
-          if count_tc == 0:
-              print("--- Debug: get_temp lines in thermal_core.c ---")
-              for line in tc.splitlines():
-                  if "get_temp" in line:
-                      print(line)
-              raise AssertionError("Could not find get_temp target in thermal_core.c")
+          assert count_tc > 0, "Could not find get_temp target in thermal_core.c"
           with open(tc_path, "w") as f:
               f.write(tc_new)
 
+          # 2. Patch power_supply_core.c safely after psy->desc->get_property()
+          psc_path = "kernel_src/drivers/power/supply/power_supply_core.c"
+          with open(psc_path, "r") as f:
+              psc = f.read()
+
+          pattern_psc = r"(return\s+psy->desc->get_property\s*\(\s*psy\s*,\s*psp\s*,\s*val\s*\)\s*;)"
+          patch_psc = r"""{
+              int _ps_ret = psy->desc->get_property(psy, psp, val);
+              if (!_ps_ret && psp == POWER_SUPPLY_PROP_TEMP && psy->desc->type == POWER_SUPPLY_TYPE_BATTERY) {
+                  if (val && val->intval >= 440 && val->intval < 580) {
+                      val->intval = 380;
+                  }
+              }
+              return _ps_ret;
+          }"""
+
+          psc_new, count_psc = re.subn(pattern_psc, patch_psc, psc, count=1)
+          assert count_psc > 0, "Could not find return psy->desc->get_property in power_supply_core.c"
+          with open(psc_path, "w") as f:
+              f.write(psc_new)
+
+          # 3. Patch drivers/iio/inkern.c safely at function exit
+          iio_path = "kernel_src/drivers/iio/inkern.c"
+          with open(iio_path, "r") as f:
+              iio = f.read()
+
+          pattern_iio = r"(int iio_read_channel_processed\s*\(\s*struct iio_channel \*chan\s*,\s*int \*val\s*\)\s*\{[\s\S]*?)(return\s+ret\s*;)"
+          patch_iio = r"""\1if (ret >= 0 && val && chan && chan->channel && chan->channel->datasheet_name &&
+              (strstr(chan->channel->datasheet_name, "bat") ||
+               strstr(chan->channel->datasheet_name, "ntc") ||
+               strstr(chan->channel->datasheet_name, "temp"))) {
+              if (*val >= 44000 && *val < 58000) {
+                  *val = 38000;
+              } else if (*val >= 400 && *val <= 610) {
+                  *val = 680;
+              }
+          }
+          \2"""
+
+          iio_new, count_iio = re.subn(pattern_iio, patch_iio, iio, count=1)
+          assert count_iio > 0, "Could not find return ret in iio_read_channel_processed"
+          with open(iio_path, "w") as f:
+              f.write(iio_new)
+
+          # 4. Patch power_supply_sysfs.c (Blocks userspace current throttling)
           ps_path = "kernel_src/drivers/power/supply/power_supply_sysfs.c"
           with open(ps_path, "r") as f:
               ps = f.read()
@@ -72,16 +112,11 @@ jobs:
           }
           \1"""
           ps_new, count_ps = re.subn(pattern_ps, patch_ps, ps, count=1)
-          if count_ps == 0:
-              print("--- Debug: set_property lines in power_supply_sysfs.c ---")
-              for line in ps.splitlines():
-                  if "set_property" in line:
-                      print(line)
-              raise AssertionError("Could not find power_supply_set_property target")
+          assert count_ps > 0, "Could not find power_supply_set_property target"
           with open(ps_path, "w") as f:
               f.write(ps_new)
 
-          print("Patches applied successfully.")
+          print("All 4 battery thermal & charging bypass patches applied safely.")
           EOF
 
       - name: Compile GKI kernel Image matching stock KMI
