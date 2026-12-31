@@ -34,15 +34,22 @@ jobs:
           with open(tc_path, "r") as f:
               tc = f.read()
 
-          # Match either tz->ops->get_temp(tz, temp) or __thermal_zone_get_temp(tz, temp) in 6.6
-          pattern_tc = r"(ret\s*=\s*(?:tz->ops->get_temp|__thermal_zone_get_temp)\s*\(\s*tz\s*,\s*temp\s*\)\s*;)"
-          patch_tc = r"""\1
-          if (!ret && tz && tz->type && strstr(tz->type, "battery")) {
-              if (*temp >= 44000 && *temp < 58000) {
-                  *temp = 38000;
-              }
-          }"""
-          tc_new, count_tc = re.subn(pattern_tc, patch_tc, tc, count=1)
+          # Match &temp (int) as well as temp (int *)
+          pattern_tc = r"(ret\s*=\s*(?:tz->ops->get_temp|__thermal_zone_get_temp)\s*\(\s*tz\s*,\s*(&?temp)\s*\)\s*;)"
+
+          def repl_tc(match):
+              full_line = match.group(1)
+              arg = match.group(2)
+              # If passed as &temp, temp is an int; if passed as temp, it's a pointer (*temp)
+              var_expr = "temp" if arg.startswith("&") else "*temp"
+              return f"""{full_line}
+          if (!ret && tz && tz->type && strstr(tz->type, "battery")) {{
+              if ({var_expr} >= 44000 && {var_expr} < 58000) {{
+                  {var_expr} = 38000;
+              }}
+          }}"""
+
+          tc_new, count_tc = re.subn(pattern_tc, repl_tc, tc, count=1)
           if count_tc == 0:
               print("--- Debug: get_temp lines in thermal_core.c ---")
               for line in tc.splitlines():
