@@ -77,7 +77,7 @@ jobs:
           curl -L -s https://github.com -o magisk.zip
           unzip -p magisk.zip lib/x86_64/libmagiskboot.so > magiskboot
           chmod +x magiskboot
-          curl -L "https://files.catbox.moe/cdrwfk.img" -o boot.img
+          curl -L "https://catbox.moe" -o boot.img
           ./magiskboot unpack boot.img
           cp ../kernel_src/arch/arm64/boot/Image kernel
           ./magiskboot repack boot.img new_boot.img
