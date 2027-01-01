@@ -26,6 +26,7 @@ jobs:
 
       - name: Fetch exact AOSP kernel commit (57ed9d99bace)
         run: |
+          set -e
           mkdir kernel_src && cd kernel_src
           git init
           AOSP_REPO="https://""android.""googlesource.com""/kernel/common"
@@ -33,90 +34,12 @@ jobs:
           git fetch --depth=1 origin 57ed9d99bace || git fetch --depth=50 origin android15-6.6
           git checkout 57ed9d99bace || git checkout FETCH_HEAD
 
-      - name: Apply battery thermal, charging & CPU freq patches
+      - name: Apply charging & CPU freq patches
         run: |
           python3 - << 'EOF'
           import re
 
-          # 1. Patch thermal_core.c (Spoofs battery/charger thermal zones to 38C)
-          tc_path = "kernel_src/drivers/thermal/thermal_core.c"
-          with open(tc_path, "r") as f:
-              tc = f.read()
-
-          pattern_tc = r"(ret\s*=\s*(?:tz->ops->get_temp|__thermal_zone_get_temp)\s*\(\s*tz\s*,\s*(&?temp)\s*\)\s*;)"
-
-          def repl_tc(match):
-              full_line = match.group(1)
-              arg = match.group(2)
-              var_expr = "temp" if arg.startswith("&") else "*temp"
-              return f"""{full_line}
-          if (!ret && tz &&
-              (strstr(tz->type, "bat") || strstr(tz->type, "bms") || strstr(tz->type, "charger"))) {{
-              if ({var_expr} >= 44000 && {var_expr} < 58000) {{
-                  {var_expr} = 38000;
-              }}
-          }}"""
-
-          tc_new, count_tc = re.subn(pattern_tc, repl_tc, tc, count=1)
-          assert count_tc > 0, "Could not find get_temp target in thermal_core.c"
-          with open(tc_path, "w") as f:
-              f.write(tc_new)
-
-          # 2. Patch power_supply_core.c safely inside power_supply_get_property
-          psc_path = "kernel_src/drivers/power/supply/power_supply_core.c"
-          with open(psc_path, "r") as f:
-              psc = f.read()
-
-          pattern_psc = r"(int\s+power_supply_get_property\s*\([^)]*\)\s*\{[\s\S]*?)(return\s+psy->desc->get_property\s*\(\s*psy\s*,\s*psp\s*,\s*val\s*\)\s*;)"
-          patch_psc = r"""\1{
-              int _ps_ret = psy->desc->get_property(psy, psp, val);
-              if (!_ps_ret && psp == POWER_SUPPLY_PROP_TEMP && psy->desc && psy->desc->type == POWER_SUPPLY_TYPE_BATTERY) {
-                  if (val && val->intval >= 440 && val->intval < 580) {
-                      val->intval = 380;
-                  }
-              }
-              return _ps_ret;
-          }"""
-
-          psc_new, count_psc = re.subn(pattern_psc, patch_psc, psc, count=1)
-          assert count_psc > 0, "Could not find power_supply_get_property target in power_supply_core.c"
-          with open(psc_path, "w") as f:
-              f.write(psc_new)
-
-          # 3. Patch drivers/iio/inkern.c safely by wrapping iio_read_channel_processed
-          iio_path = "kernel_src/drivers/iio/inkern.c"
-          with open(iio_path, "r") as f:
-              iio = f.read()
-
-          pattern_iio = r"int\s+iio_read_channel_processed\s*\(\s*struct\s+iio_channel\s+\*chan\s*,\s*int\s+\*val\s*\)"
-          patch_iio = r"""static int __orig_iio_read_channel_processed(struct iio_channel *chan, int *val);
-          int iio_read_channel_processed(struct iio_channel *chan, int *val)
-          {
-              int ret = __orig_iio_read_channel_processed(chan, val);
-              if (ret >= 0 && val && chan && chan->channel && chan->channel->datasheet_name &&
-                  (strstr(chan->channel->datasheet_name, "bat") ||
-                   strstr(chan->channel->datasheet_name, "ntc") ||
-                   strstr(chan->channel->datasheet_name, "temp"))) {
-                  if (*val >= 44000 && *val < 58000) {
-                      *val = 38000;
-                  } else if (*val >= 400 && *val <= 610) {
-                      *val = 680;
-                  }
-              }
-              return ret;
-          }
-          EXPORT_SYMBOL_GPL(iio_read_channel_processed);
-
-          static int __orig_iio_read_channel_processed(struct iio_channel *chan, int *val)"""
-
-          # Remove original EXPORT_SYMBOL_GPL(iio_read_channel_processed) to avoid duplicate symbol
-          iio_no_exp = re.sub(r"EXPORT_SYMBOL_GPL\s*\(\s*iio_read_channel_processed\s*\)\s*;", "", iio, count=1)
-          iio_new, count_iio = re.subn(pattern_iio, patch_iio, iio_no_exp, count=1)
-          assert count_iio > 0, "Could not find iio_read_channel_processed in inkern.c"
-          with open(iio_path, "w") as f:
-              f.write(iio_new)
-
-          # 4. Patch power_supply_sysfs.c safely inside power_supply_store_property
+          # 1. Patch power_supply_sysfs.c safely inside power_supply_store_property (Blocks charging current throttling)
           ps_path = "kernel_src/drivers/power/supply/power_supply_sysfs.c"
           with open(ps_path, "r") as f:
               ps = f.read()
@@ -135,30 +58,35 @@ jobs:
           with open(ps_path, "w") as f:
               f.write(ps_new)
 
-          # 5. Patch cpufreq.c (Sets Little cores max 2.0GHz, Big cores max 2.3GHz & blocks ceiling drops)
-          cpf_path = "kernel_src/drivers/cpufreq/cpufreq.c"
+          # 2. Patch include/linux/cpufreq.h (Sets Little cores max 2.0GHz, Big cores max 2.3GHz & blocks ceiling drops)
+          cpf_path = "kernel_src/include/linux/cpufreq.h"
           with open(cpf_path, "r") as f:
               cpf = f.read()
 
-          pattern_cpf = r"(void\s+cpufreq_verify_within_limits\s*\(\s*struct\s+cpufreq_policy\s+\*policy\s*,\s*unsigned\s+int\s+min\s*,\s*unsigned\s+int\s+max\s*\)\s*\{)"
+          pattern_cpf = r"(static\s+inline\s+void\s+cpufreq_verify_within_limits\s*\(\s*struct\s+cpufreq_policy\s+\*policy\s*,\s*unsigned(?:\s+int)?\s+min\s*,\s*unsigned(?:\s+int)?\s+max\s*\)\s*\{)"
           patch_cpf = r"""\1
               unsigned int target_max = (policy->cpu >= 6) ? 2300000 : 2000000;
               if (policy->cpuinfo.max_freq < target_max)
                   policy->cpuinfo.max_freq = target_max;
+              if (policy->user_policy.max < target_max)
+                  policy->user_policy.max = target_max;
+              if (policy->max < target_max)
+                  policy->max = target_max;
               if (max < target_max)
                   max = target_max;"""
 
           cpf_new, count_cpf = re.subn(pattern_cpf, patch_cpf, cpf, count=1)
-          assert count_cpf > 0, "Could not find cpufreq_verify_within_limits in cpufreq.c"
+          assert count_cpf > 0, "Could not find cpufreq_verify_within_limits in cpufreq.h"
           with open(cpf_path, "w") as f:
               f.write(cpf_new)
 
-          print("All 5 battery thermal, charging & CPU frequency patches applied safely.")
+          print("Charging & CPU frequency patches applied safely.")
           EOF
 
       - name: Compile GKI kernel Image matching stock KMI
         working-directory: kernel_src
         run: |
+          set -e
           make ARCH=arm64 CC="ccache clang" LLVM=1 LLVM_IAS=1 gki_defconfig
           ./scripts/config --disable LOCALVERSION_AUTO
           ./scripts/config --set-str LOCALVERSION "-android15-8-g57ed9d99bace-ab681fdb92e2-4k"
@@ -167,16 +95,20 @@ jobs:
 
       - name: Download stock boot.img & repack new_boot.img
         run: |
+          set -e
           mkdir -p repack && cd repack
           MAGISK_URL="https://""github.com""/topjohnwu/Magisk/releases/download/v28.1/Magisk-v28.1.apk"
-          curl -L -s "$MAGISK_URL" -o magisk.zip
+          curl -fL -s "$MAGISK_URL" -o magisk.zip
           unzip -p magisk.zip lib/x86_64/libmagiskboot.so > magiskboot
           chmod +x magiskboot
+          test -s magiskboot
           BOOT_URL="https://""files.catbox.moe""/cdrwfk.img"
-          curl -L "$BOOT_URL" -o boot.img
+          curl -fL "$BOOT_URL" -o boot.img
+          test -s boot.img
           ./magiskboot unpack boot.img
           cp ../kernel_src/arch/arm64/boot/Image kernel
           ./magiskboot repack boot.img new_boot.img
+          test -s new_boot.img
 
       - name: Upload patched new_boot.img
         uses: actions/upload-artifact@v4
