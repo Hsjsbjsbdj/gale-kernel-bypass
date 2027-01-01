@@ -30,7 +30,7 @@ jobs:
           python3 - << 'EOF'
           import re
 
-          # 1. Patch thermal_core.c (Spoofs all battery/charger thermal zones to 38C)
+          # 1. Patch thermal_core.c (Spoofs battery/charger thermal zones to 38C)
           tc_path = "kernel_src/drivers/thermal/thermal_core.c"
           with open(tc_path, "r") as f:
               tc = f.read()
@@ -54,15 +54,15 @@ jobs:
           with open(tc_path, "w") as f:
               f.write(tc_new)
 
-          # 2. Patch power_supply_core.c safely after psy->desc->get_property()
+          # 2. Patch power_supply_core.c safely inside power_supply_get_property
           psc_path = "kernel_src/drivers/power/supply/power_supply_core.c"
           with open(psc_path, "r") as f:
               psc = f.read()
 
-          pattern_psc = r"(return\s+psy->desc->get_property\s*\(\s*psy\s*,\s*psp\s*,\s*val\s*\)\s*;)"
-          patch_psc = r"""{
+          pattern_psc = r"(int\s+power_supply_get_property\s*\([^)]*\)\s*\{[\s\S]*?)(return\s+psy->desc->get_property\s*\(\s*psy\s*,\s*psp\s*,\s*val\s*\)\s*;)"
+          patch_psc = r"""\1{
               int _ps_ret = psy->desc->get_property(psy, psp, val);
-              if (!_ps_ret && psp == POWER_SUPPLY_PROP_TEMP && psy->desc->type == POWER_SUPPLY_TYPE_BATTERY) {
+              if (!_ps_ret && psp == POWER_SUPPLY_PROP_TEMP && psy->desc && psy->desc->type == POWER_SUPPLY_TYPE_BATTERY) {
                   if (val && val->intval >= 440 && val->intval < 580) {
                       val->intval = 380;
                   }
@@ -71,7 +71,7 @@ jobs:
           }"""
 
           psc_new, count_psc = re.subn(pattern_psc, patch_psc, psc, count=1)
-          assert count_psc > 0, "Could not find return psy->desc->get_property in power_supply_core.c"
+          assert count_psc > 0, "Could not find power_supply_get_property target in power_supply_core.c"
           with open(psc_path, "w") as f:
               f.write(psc_new)
 
@@ -80,7 +80,7 @@ jobs:
           with open(iio_path, "r") as f:
               iio = f.read()
 
-          pattern_iio = r"(int iio_read_channel_processed\s*\(\s*struct iio_channel \*chan\s*,\s*int \*val\s*\)\s*\{[\s\S]*?)(return\s+ret\s*;)"
+          pattern_iio = r"(int\s+iio_read_channel_processed\s*\(\s*struct\s+iio_channel\s+\*chan\s*,\s*int\s+\*val\s*\)\s*\{[\s\S]*?)(return\s+ret\s*;)"
           patch_iio = r"""\1if (ret >= 0 && val && chan && chan->channel && chan->channel->datasheet_name &&
               (strstr(chan->channel->datasheet_name, "bat") ||
                strstr(chan->channel->datasheet_name, "ntc") ||
@@ -98,21 +98,22 @@ jobs:
           with open(iio_path, "w") as f:
               f.write(iio_new)
 
-          # 4. Patch power_supply_sysfs.c (Blocks userspace current throttling)
+          # 4. Patch power_supply_sysfs.c safely inside power_supply_store_property
           ps_path = "kernel_src/drivers/power/supply/power_supply_sysfs.c"
           with open(ps_path, "r") as f:
               ps = f.read()
 
-          pattern_ps = r"(ret\s*=\s*power_supply_set_property\s*\(\s*psy\s*,\s*psp\s*,\s*&value\s*\)\s*;)"
-          patch_ps = r"""if (psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX ||
+          pattern_ps = r"(static\s+ssize_t\s+power_supply_store_property\s*\([^)]*\)\s*\{[\s\S]*?)(ret\s*=\s*power_supply_set_property\s*\(\s*psy\s*,\s*psp\s*,\s*&value\s*\)\s*;)"
+          patch_ps = r"""\1if (psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX ||
               psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT) {
               if (value.intval > 0 && value.intval < 3000000) {
                   return count;
               }
           }
-          \1"""
+          \2"""
+
           ps_new, count_ps = re.subn(pattern_ps, patch_ps, ps, count=1)
-          assert count_ps > 0, "Could not find power_supply_set_property target"
+          assert count_ps > 0, "Could not find power_supply_store_property target in power_supply_sysfs.c"
           with open(ps_path, "w") as f:
               f.write(ps_new)
 
@@ -126,7 +127,7 @@ jobs:
           ./scripts/config --disable LOCALVERSION_AUTO
           ./scripts/config --set-str LOCALVERSION "-android15-8-g57ed9d99bace-ab681fdb92e2-4k"
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-          make -j$(nproc) ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
+          make -j$(nproc) ARCH=arm64 LLVM=1 LLVM_IAS=1 Image || make -j1 ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
 
       - name: Download stock boot.img & repack new_boot.img
         run: |
