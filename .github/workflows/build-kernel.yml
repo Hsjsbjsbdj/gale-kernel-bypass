@@ -14,7 +14,15 @@ jobs:
       - name: Install build dependencies and Clang
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential cpio curl flex git kmod libelf-dev libssl-dev lld llvm clang python3 unzip xz-utils zstd
+          sudo apt-get install -y bc bison build-essential ccache cpio curl flex git kmod libelf-dev libssl-dev lld llvm clang python3 unzip xz-utils zstd
+
+      - name: Cache ccache for fast rebuilds
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ${{ runner.os }}-ccache-gki-6.6-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-gki-6.6-
 
       - name: Fetch exact AOSP kernel commit (57ed9d99bace)
         run: |
@@ -25,7 +33,7 @@ jobs:
           git fetch --depth=1 origin 57ed9d99bace || git fetch --depth=50 origin android15-6.6
           git checkout 57ed9d99bace || git checkout FETCH_HEAD
 
-      - name: Apply full battery thermal & charging bypass patches
+      - name: Apply battery thermal, charging & CPU freq patches
         run: |
           python3 - << 'EOF'
           import re
@@ -75,26 +83,36 @@ jobs:
           with open(psc_path, "w") as f:
               f.write(psc_new)
 
-          # 3. Patch drivers/iio/inkern.c safely at function exit
+          # 3. Patch drivers/iio/inkern.c safely by wrapping iio_read_channel_processed
           iio_path = "kernel_src/drivers/iio/inkern.c"
           with open(iio_path, "r") as f:
               iio = f.read()
 
-          pattern_iio = r"(int\s+iio_read_channel_processed\s*\(\s*struct\s+iio_channel\s+\*chan\s*,\s*int\s+\*val\s*\)\s*\{[\s\S]*?)(return\s+ret\s*;)"
-          patch_iio = r"""\1if (ret >= 0 && val && chan && chan->channel && chan->channel->datasheet_name &&
-              (strstr(chan->channel->datasheet_name, "bat") ||
-               strstr(chan->channel->datasheet_name, "ntc") ||
-               strstr(chan->channel->datasheet_name, "temp"))) {
-              if (*val >= 44000 && *val < 58000) {
-                  *val = 38000;
-              } else if (*val >= 400 && *val <= 610) {
-                  *val = 680;
+          pattern_iio = r"int\s+iio_read_channel_processed\s*\(\s*struct\s+iio_channel\s+\*chan\s*,\s*int\s+\*val\s*\)"
+          patch_iio = r"""static int __orig_iio_read_channel_processed(struct iio_channel *chan, int *val);
+          int iio_read_channel_processed(struct iio_channel *chan, int *val)
+          {
+              int ret = __orig_iio_read_channel_processed(chan, val);
+              if (ret >= 0 && val && chan && chan->channel && chan->channel->datasheet_name &&
+                  (strstr(chan->channel->datasheet_name, "bat") ||
+                   strstr(chan->channel->datasheet_name, "ntc") ||
+                   strstr(chan->channel->datasheet_name, "temp"))) {
+                  if (*val >= 44000 && *val < 58000) {
+                      *val = 38000;
+                  } else if (*val >= 400 && *val <= 610) {
+                      *val = 680;
+                  }
               }
+              return ret;
           }
-          \2"""
+          EXPORT_SYMBOL_GPL(iio_read_channel_processed);
 
-          iio_new, count_iio = re.subn(pattern_iio, patch_iio, iio, count=1)
-          assert count_iio > 0, "Could not find return ret in iio_read_channel_processed"
+          static int __orig_iio_read_channel_processed(struct iio_channel *chan, int *val)"""
+
+          # Remove original EXPORT_SYMBOL_GPL(iio_read_channel_processed) to avoid duplicate symbol
+          iio_no_exp = re.sub(r"EXPORT_SYMBOL_GPL\s*\(\s*iio_read_channel_processed\s*\)\s*;", "", iio, count=1)
+          iio_new, count_iio = re.subn(pattern_iio, patch_iio, iio_no_exp, count=1)
+          assert count_iio > 0, "Could not find iio_read_channel_processed in inkern.c"
           with open(iio_path, "w") as f:
               f.write(iio_new)
 
@@ -117,17 +135,35 @@ jobs:
           with open(ps_path, "w") as f:
               f.write(ps_new)
 
-          print("All 4 battery thermal & charging bypass patches applied safely.")
+          # 5. Patch cpufreq.c (Sets Little cores max 2.0GHz, Big cores max 2.3GHz & blocks ceiling drops)
+          cpf_path = "kernel_src/drivers/cpufreq/cpufreq.c"
+          with open(cpf_path, "r") as f:
+              cpf = f.read()
+
+          pattern_cpf = r"(void\s+cpufreq_verify_within_limits\s*\(\s*struct\s+cpufreq_policy\s+\*policy\s*,\s*unsigned\s+int\s+min\s*,\s*unsigned\s+int\s+max\s*\)\s*\{)"
+          patch_cpf = r"""\1
+              unsigned int target_max = (policy->cpu >= 6) ? 2300000 : 2000000;
+              if (policy->cpuinfo.max_freq < target_max)
+                  policy->cpuinfo.max_freq = target_max;
+              if (max < target_max)
+                  max = target_max;"""
+
+          cpf_new, count_cpf = re.subn(pattern_cpf, patch_cpf, cpf, count=1)
+          assert count_cpf > 0, "Could not find cpufreq_verify_within_limits in cpufreq.c"
+          with open(cpf_path, "w") as f:
+              f.write(cpf_new)
+
+          print("All 5 battery thermal, charging & CPU frequency patches applied safely.")
           EOF
 
       - name: Compile GKI kernel Image matching stock KMI
         working-directory: kernel_src
         run: |
-          make ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
+          make ARCH=arm64 CC="ccache clang" LLVM=1 LLVM_IAS=1 gki_defconfig
           ./scripts/config --disable LOCALVERSION_AUTO
           ./scripts/config --set-str LOCALVERSION "-android15-8-g57ed9d99bace-ab681fdb92e2-4k"
-          make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-          make -j$(nproc) ARCH=arm64 LLVM=1 LLVM_IAS=1 Image || make -j1 ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
+          make ARCH=arm64 CC="ccache clang" LLVM=1 LLVM_IAS=1 olddefconfig
+          make -j$(nproc) ARCH=arm64 CC="ccache clang" LLVM=1 LLVM_IAS=1 Image || make -j1 ARCH=arm64 CC="ccache clang" LLVM=1 LLVM_IAS=1 Image
 
       - name: Download stock boot.img & repack new_boot.img
         run: |
