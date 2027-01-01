@@ -42,7 +42,7 @@ jobs:
               arg = match.group(2)
               var_expr = "temp" if arg.startswith("&") else "*temp"
               return f"""{full_line}
-          if (!ret && tz && tz->type &&
+          if (!ret && tz &&
               (strstr(tz->type, "bat") || strstr(tz->type, "bms") || strstr(tz->type, "charger"))) {{
               if ({var_expr} >= 44000 && {var_expr} < 58000) {{
                   {var_expr} = 38000;
